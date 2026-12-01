@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/lib/pq"
+	"information-broker/config"
 )
 
 // TestRequeueCatchupLoadersContract verifies the catch-up loader predicates
@@ -18,21 +21,7 @@ import (
 // bodies alone. Skipped unless DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD
 // point at a disposable database, e.g. the local preview container.
 func TestRequeueCatchupLoadersContract(t *testing.T) {
-	host := os.Getenv("DB_HOST")
-	if host == "" {
-		t.Skip("DB_HOST not set; catch-up loader contract needs a disposable database")
-	}
-	dsn := fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=disable",
-		host, getenvDefault("DB_PORT", "5432"), getenvDefault("DB_NAME", "information_broker"),
-		getenvDefault("DB_USER", "postgres"), os.Getenv("DB_PASSWORD"))
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer db.Close()
-	if err := db.Ping(); err != nil {
-		t.Skipf("database unreachable: %v", err)
-	}
+	db := openRequeueTestDB(t)
 
 	const prefix = "https://requeue-contract-test.invalid/"
 	cleanup := func() {
@@ -111,6 +100,72 @@ func TestRequeueCatchupLoadersContract(t *testing.T) {
 			t.Errorf("regular path selected posted row %s", a.URL)
 		}
 	}
+}
+
+// TestRequeueFailedSummariesRescuesDiscordExcludedFeeds drives the command the
+// way an operator does after a summarizer outage. Feeds excluded from Discord
+// (the CVE feeds) are still summarized, so --failed-summaries, which never
+// posts, must rescue their failed rows; the default mode does post, so it must
+// keep skipping them. Needs the same disposable database as the test above.
+func TestRequeueFailedSummariesRescuesDiscordExcludedFeeds(t *testing.T) {
+	db := openRequeueTestDB(t)
+
+	const url = "https://requeue-excluded-feed-test.invalid/CVE-2026-0001"
+	cleanup := func() {
+		db.Exec(`DELETE FROM articles WHERE url = $1`, url)
+	}
+	cleanup()
+	defer cleanup()
+	_, err := db.Exec(`INSERT INTO articles (url, title, full_content, summary, posted_to_discord, fetch_time, feed_url, publish_date)
+		VALUES ($1, 'CVE-2026-0001', $2, 'summary unavailable', FALSE, now(), 'https://cvefeed.io/rssfeed/latest.xml', now() - interval '2 days')`,
+		url, strings.Repeat("word ", 100))
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	cfg := &config.Config{}
+	cfg.Discord.ExcludedFeeds = []string{"cvefeed.io"}
+
+	if listed := requeueDryRun(t, db, cfg, "--failed-summaries"); !strings.Contains(listed, url) {
+		t.Errorf("--failed-summaries must rescue a failed row from a Discord-excluded feed; the dry run listed:\n%s", listed)
+	}
+	if listed := requeueDryRun(t, db, cfg); strings.Contains(listed, url) {
+		t.Errorf("the default mode posts to Discord and must keep skipping excluded feeds; the dry run listed:\n%s", listed)
+	}
+}
+
+// requeueDryRun runs the requeue command with --dry-run and returns its log.
+func requeueDryRun(t *testing.T, db *sql.DB, cfg *config.Config, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	if err := runRequeue(db, cfg, append(args, "--dry-run")); err != nil {
+		t.Fatalf("requeue %v: %v", args, err)
+	}
+	return out.String()
+}
+
+// openRequeueTestDB connects to the disposable database named by DB_HOST and
+// friends, e.g. the local preview container, and skips the test without one.
+func openRequeueTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	host := os.Getenv("DB_HOST")
+	if host == "" {
+		t.Skip("DB_HOST not set; requeue database tests need a disposable database")
+	}
+	dsn := fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=disable",
+		host, getenvDefault("DB_PORT", "5432"), getenvDefault("DB_NAME", "information_broker"),
+		getenvDefault("DB_USER", "postgres"), os.Getenv("DB_PASSWORD"))
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(); err != nil {
+		t.Skipf("database unreachable: %v", err)
+	}
+	return db
 }
 
 func getenvDefault(key, def string) string {

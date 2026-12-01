@@ -164,17 +164,19 @@ func capCandidates(in []requeueArticle, limit int) []requeueArticle {
 //
 // --failed-summaries rescues articles whose summary is the 'summary unavailable' failure marker,
 // regardless of posted state: rows that failed before the Discord post step are stranded (the live
-// monitor never retries failed rows). It never sends to Discord (webhooks are stripped) and marks
-// each rescued row posted, so a later default-mode catch-up can't post months-old news. Summaries
-// need real article text, so bodies under failedSummaryMinContent chars are left failed. All three
-// modes stay disjoint by summary predicate. --limit bounds the batch in any mode.
+// monitor never retries failed rows). It never sends to Discord (webhooks are stripped), so it also
+// rescues feeds excluded from Discord, which are summarized like any other feed. Each rescued row
+// that could be posted is marked posted, so a later default-mode catch-up can't post months-old
+// news; rows from excluded feeds keep their posted state. Summaries need real article text, so
+// bodies under failedSummaryMinContent chars are left failed. All three modes stay disjoint by
+// summary predicate. --limit bounds the batch in any mode.
 func runRequeue(db *sql.DB, cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("requeue", flag.ContinueOnError)
 	window := fs.Duration("since", 48*time.Hour, "only articles stored within this window")
 	dryRun := fs.Bool("dry-run", false, "list what would be requeued and exit")
 	skipPost := fs.Bool("skip-post", false, "summarize and mark as posted without sending to Discord")
 	missingSummary := fs.Bool("missing-summary", false, "requeue already-posted articles whose summary is NULL (e.g. after 'repair' reset it); never posts to Discord")
-	failedSummaries := fs.Bool("failed-summaries", false, "requeue articles whose summary is the 'summary unavailable' failure marker (e.g. after an outage); never sends to Discord, marks rescued rows posted")
+	failedSummaries := fs.Bool("failed-summaries", false, "requeue articles whose summary is the 'summary unavailable' failure marker (e.g. after an outage), feeds excluded from Discord included; never sends to Discord, marks rescued rows posted unless their feed is excluded")
 	limit := fs.Int("limit", 0, "max articles to requeue in this run (0 = all)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -194,7 +196,9 @@ func runRequeue(db *sql.DB, cfg *config.Config, args []string) error {
 		if err != nil {
 			return err
 		}
-		candidates = capCandidates(selectRequeueCandidates(stored, cfg.Discord.IsFeedExcluded, cfg.App.ArticleCutoffDate), *limit)
+		// The Discord exclusion list gates posting, and this mode never posts.
+		notExcluded := func(string) bool { return false }
+		candidates = capCandidates(selectRequeueCandidates(stored, notExcluded, cfg.App.ArticleCutoffDate), *limit)
 		log.Printf("requeue: %d articles with 'summary unavailable' and %d+ chars, %d eligible", len(stored), failedSummaryMinContent, len(candidates))
 	default:
 		stored, err := loadRequeueArticles(db, time.Now().Add(-*window))
@@ -255,12 +259,13 @@ func runRequeue(db *sql.DB, cfg *config.Config, args []string) error {
 			}
 			continue
 		}
-		if *skipPost || *failedSummaries {
+		if *skipPost || (*failedSummaries && !cfg.Discord.IsFeedExcluded(a.FeedURL)) {
 			// --failed-summaries never sends to Discord, but unposted rows it
 			// rescues must still leave the stranded pool: left unposted, a
 			// later default-mode catch-up run would pick them up and post
 			// months-old news. markPosted records them as settled without
-			// sending anything.
+			// sending anything. Rows from excluded feeds are never posted by
+			// any mode, so they stay as they are.
 			if err := markPosted(db, a.URL); err != nil {
 				return fmt.Errorf("mark %q posted: %w", a.Title, err)
 			}
