@@ -456,6 +456,14 @@ The system provides comprehensive real-time and historical visibility into conte
 - **No Articles Processed**: Critical alert when no articles are processed for 24 hours
 - **Database Growth Stalled**: Alert when no new articles are added for 2 days
 
+### Service Alerts
+
+The `alertmanager` service (`alerting/`) evaluates the rules in `alerting/config.yaml` against Prometheus every 30 seconds. It posts to Discord when a rule starts firing and again when it resolves; a rule fires once its condition has held for its `duration`.
+
+- **Destination**: `ALERT_DISCORD_WEBHOOK_URL`, falling back to `DISCORD_WEBHOOK_URL`. The app's `DISCORD_WEBHOOK_URLS` list is not used for alerts, so with both unset nothing is delivered. `GET /status` on port 9093 shows whether a webhook is configured, and `GET /alerts` lists what is firing.
+- **Summarizer watchdog** (`summarizer_down`): Prometheus scrapes `llama-granite` directly, and the rule fires when it has not answered for 5 minutes. This covers a llama-server that crashed or hung while Docker still reports its container as running, which is what a failed GPU reset looks like. That state needs a host reboot. Afterwards `information-broker requeue --since <window> --skip-post` summarizes the unposted articles from the outage without posting them, and `information-broker requeue --failed-summaries` does the same for every article left as `summary unavailable`, feeds excluded from Discord included.
+- Changes to `alerting/config.yaml` take effect after `docker compose restart alertmanager`, and changes to `prometheus.yml` after `docker compose restart prometheus`.
+
 ### Grafana Dashboard Panels
 
 `grafana/dashboards/information-broker-ops.json` is a single operations dashboard for an external Grafana (Prometheus data source). It covers service status and alerts, RSS ingest, the summarizer queue and latency, Discord delivery, API traffic, failing feeds, and runtime capacity. See [docs/grafana-operations-overview.md](docs/grafana-operations-overview.md).

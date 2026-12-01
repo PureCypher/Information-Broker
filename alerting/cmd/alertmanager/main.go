@@ -8,8 +8,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -48,10 +50,12 @@ type AlertRule struct {
 	Query       string            `yaml:"query"`
 	Threshold   float64           `yaml:"threshold"`
 	Operator    string            `yaml:"operator"` // gt, lt, eq, ne
-	Duration    string            `yaml:"duration"`
+	Duration    string            `yaml:"duration"` // how long the condition must hold before the alert fires
 	Severity    string            `yaml:"severity"`
 	Description string            `yaml:"description"`
 	Labels      map[string]string `yaml:"labels"`
+
+	hold time.Duration // Duration, parsed when the config is loaded
 }
 
 // Alert represents an active alert
@@ -84,7 +88,19 @@ type AlertManager struct {
 	config       Config
 	mu           sync.RWMutex
 	activeAlerts map[string]*Alert
+	pendingSince map[string]time.Time // when the condition of a rule that is not firing yet was first seen
 	httpClient   *http.Client
+}
+
+func newAlertManager(config Config) *AlertManager {
+	return &AlertManager{
+		config:       config,
+		activeAlerts: make(map[string]*Alert),
+		pendingSince: make(map[string]time.Time),
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
+	}
 }
 
 func main() {
@@ -111,13 +127,7 @@ func main() {
 	}
 
 	// Create alert manager
-	am := &AlertManager{
-		config:       *config,
-		activeAlerts: make(map[string]*Alert),
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-	}
+	am := newAlertManager(*config)
 
 	// Start HTTP server for health checks and status
 	mux := http.NewServeMux()
@@ -160,7 +170,10 @@ func loadConfig(filename string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseConfig(data)
+}
 
+func parseConfig(data []byte) (*Config, error) {
 	var config Config
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		return nil, err
@@ -172,6 +185,18 @@ func loadConfig(filename string) (*Config, error) {
 	}
 	if config.Prometheus.URL == "" {
 		config.Prometheus.URL = "http://prometheus:9090"
+	}
+
+	for i := range config.Rules {
+		rule := &config.Rules[i]
+		if rule.Duration == "" {
+			continue
+		}
+		hold, err := time.ParseDuration(rule.Duration)
+		if err != nil {
+			return nil, fmt.Errorf("rule %s: duration: %w", rule.Name, err)
+		}
+		rule.hold = hold
 	}
 
 	return &config, nil
@@ -187,99 +212,128 @@ func (am *AlertManager) evaluateRules(ctx context.Context) {
 			return
 		case <-ticker.C:
 			for _, rule := range am.config.Rules {
-				am.evaluateRule(rule)
+				am.evaluateRule(rule, time.Now())
 			}
 		}
 	}
 }
 
-func (am *AlertManager) evaluateRule(rule AlertRule) {
-	// Query Prometheus
-	url := fmt.Sprintf("%s/api/v1/query?query=%s", am.config.Prometheus.URL, rule.Query)
-	resp, err := am.httpClient.Get(url)
+// evaluateRule moves one rule through its states. The condition has to hold for
+// the rule's duration before the alert fires, and the alert resolves as soon as
+// the condition clears. A failed query changes nothing: not being able to ask
+// Prometheus says nothing about the system being watched.
+func (am *AlertManager) evaluateRule(rule AlertRule, now time.Time) {
+	value, breached, err := am.queryRule(rule)
 	if err != nil {
-		log.Printf("Failed to query Prometheus for rule %s: %v", rule.Name, err)
+		log.Printf("Failed to evaluate rule %s: %v", rule.Name, err)
 		return
+	}
+
+	var notify *Alert
+	am.mu.Lock()
+	alert, firing := am.activeAlerts[rule.Name]
+	switch {
+	case breached && !firing:
+		since, pending := am.pendingSince[rule.Name]
+		if !pending {
+			since = now
+			am.pendingSince[rule.Name] = since
+		}
+		if now.Sub(since) >= rule.hold {
+			delete(am.pendingSince, rule.Name)
+			notify = &Alert{
+				Name:        rule.Name,
+				Status:      "firing",
+				Severity:    rule.Severity,
+				Description: rule.Description,
+				Value:       value,
+				Threshold:   rule.Threshold,
+				Labels:      rule.Labels,
+				StartsAt:    since,
+			}
+			am.activeAlerts[rule.Name] = notify
+		}
+	case !breached:
+		delete(am.pendingSince, rule.Name)
+		if firing {
+			delete(am.activeAlerts, rule.Name)
+			alert.EndsAt = &now
+			alert.Status = "resolved"
+			notify = alert
+		}
+	}
+	am.mu.Unlock()
+
+	if notify == nil {
+		return
+	}
+	am.sendAlert(notify)
+	if notify.Status == "firing" {
+		log.Printf("Alert fired: %s (value: %f, threshold: %f)", rule.Name, value, rule.Threshold)
+	} else {
+		log.Printf("Alert resolved: %s", rule.Name)
+	}
+}
+
+// queryRule runs the rule's query and reports whether any returned series
+// crosses the threshold, along with that series' value. No series means the
+// condition does not hold: the shipped rules filter in PromQL (`... > 0.1`), so
+// a healthy system returns an empty result.
+func (am *AlertManager) queryRule(rule AlertRule) (float64, bool, error) {
+	endpoint := am.config.Prometheus.URL + "/api/v1/query?" + url.Values{"query": {rule.Query}}.Encode()
+	resp, err := am.httpClient.Get(endpoint)
+	if err != nil {
+		return 0, false, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		log.Printf("Failed to read Prometheus response: %v", err)
-		return
+		return 0, false, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, false, fmt.Errorf("prometheus returned %s: %.200s", resp.Status, body)
 	}
 
 	var promResp PrometheusResponse
 	if err := json.Unmarshal(body, &promResp); err != nil {
-		log.Printf("Failed to parse Prometheus response: %v", err)
-		return
+		return 0, false, fmt.Errorf("parse prometheus response: %w", err)
+	}
+	if promResp.Status != "success" {
+		return 0, false, fmt.Errorf("prometheus query status %q", promResp.Status)
 	}
 
-	// Check if alert should fire
 	for _, result := range promResp.Data.Result {
 		if len(result.Value) < 2 {
 			continue
 		}
-
-		value, ok := result.Value[1].(string)
+		text, ok := result.Value[1].(string)
 		if !ok {
 			continue
 		}
-
-		var numValue float64
-		if _, err := fmt.Sscanf(value, "%f", &numValue); err != nil {
+		value, err := strconv.ParseFloat(text, 64)
+		if err != nil {
 			continue
 		}
-
-		shouldAlert := false
-		switch rule.Operator {
-		case "gt":
-			shouldAlert = numValue > rule.Threshold
-		case "lt":
-			shouldAlert = numValue < rule.Threshold
-		case "eq":
-			shouldAlert = numValue == rule.Threshold
-		case "ne":
-			shouldAlert = numValue != rule.Threshold
-		}
-
-		alertKey := rule.Name
-		am.mu.Lock()
-		if shouldAlert {
-			if _, exists := am.activeAlerts[alertKey]; !exists {
-				// New alert
-				alert := &Alert{
-					Name:        rule.Name,
-					Status:      "firing",
-					Severity:    rule.Severity,
-					Description: rule.Description,
-					Value:       numValue,
-					Threshold:   rule.Threshold,
-					Labels:      rule.Labels,
-					StartsAt:    time.Now(),
-				}
-				am.activeAlerts[alertKey] = alert
-				am.mu.Unlock()
-				am.sendAlert(alert)
-				log.Printf("Alert fired: %s (value: %f, threshold: %f)", rule.Name, numValue, rule.Threshold)
-			} else {
-				am.mu.Unlock()
-			}
-		} else {
-			if alert, exists := am.activeAlerts[alertKey]; exists {
-				// Alert resolved
-				now := time.Now()
-				alert.EndsAt = &now
-				alert.Status = "resolved"
-				delete(am.activeAlerts, alertKey)
-				am.mu.Unlock()
-				am.sendAlert(alert)
-				log.Printf("Alert resolved: %s", rule.Name)
-			} else {
-				am.mu.Unlock()
-			}
+		if crossesThreshold(rule.Operator, value, rule.Threshold) {
+			return value, true, nil
 		}
 	}
+	return 0, false, nil
+}
+
+func crossesThreshold(operator string, value, threshold float64) bool {
+	switch operator {
+	case "gt":
+		return value > threshold
+	case "lt":
+		return value < threshold
+	case "eq":
+		return value == threshold
+	case "ne":
+		return value != threshold
+	}
+	return false
 }
 
 func (am *AlertManager) sendAlert(alert *Alert) {

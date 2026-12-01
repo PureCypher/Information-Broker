@@ -57,6 +57,20 @@ rules:
       service: "information-broker"
       component: "summarizer"
 
+  # Watchdog for the summarizer itself. Prometheus scrapes llama-granite directly
+  # (job "llama-granite" in prometheus.yml), so this also catches a container that
+  # Docker still reports as running while llama-server no longer answers.
+  - name: "summarizer_down"
+    query: "up{job=\"llama-granite\"} < 1"
+    threshold: 1
+    operator: "lt"
+    duration: "5m"
+    severity: "critical"
+    description: "The summarizer (llama-granite) has not answered for 5 minutes. New articles are stored as 'summary unavailable' and are not posted. Check `docker logs information-broker-llama-granite` and the kernel log for amdgpu errors; a hung GPU needs a host reboot."
+    labels:
+      service: "information-broker"
+      component: "summarizer"
+
   - name: "database_connection_issues"
     query: "database_connections{state=\"open\"} < 1"
     threshold: 1
@@ -69,7 +83,8 @@ rules:
       component: "database"
 
   - name: "high_http_error_rate"
-    query: "rate(http_requests_total{status_code!~\"2..\"}[5m]) / rate(http_requests_total[5m]) > 0.1"
+    # The status_code label holds the status text ("OK", "Not Found"), not the number.
+    query: "sum(rate(http_requests_total{status_code!=\"OK\"}[5m])) / sum(rate(http_requests_total[5m])) > 0.1"
     threshold: 0.1
     operator: "gt"
     duration: "3m"
@@ -80,7 +95,8 @@ rules:
       component: "api"
 
   - name: "no_new_articles_found"
-    query: "increase(new_articles_found_total[1h]) == 0"
+    # Summed over all feeds: per feed, most have no new article in any given hour.
+    query: "sum(increase(new_articles_found_total[1h])) == 0"
     threshold: 0
     operator: "eq"
     duration: "1h"

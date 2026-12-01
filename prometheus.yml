@@ -35,3 +35,11 @@ scrape_configs:
     # Liveness is derived from this job's `up` series. (A separate /health job
     # was removed: /health returns JSON, which Prometheus cannot parse as
     # metrics, so it produced a permanently-down target.)
+
+  # The summarizer. Its `up` series drives the summarizer_down alert in
+  # alerting/config.yaml; llama-server serves /metrics because of its --metrics flag.
+  - job_name: 'llama-granite'
+    static_configs:
+      - targets: ['llama-granite:8080']
+    scrape_interval: 30s
+    scrape_timeout: 10s

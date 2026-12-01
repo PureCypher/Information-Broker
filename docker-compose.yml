@@ -281,7 +281,9 @@ services:
     ports:
       - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
     environment:
-      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      # Alerts go to ALERT_DISCORD_WEBHOOK_URL when it is set, else to DISCORD_WEBHOOK_URL.
+      # The app's DISCORD_WEBHOOK_URLS list is never used for alerts.
+      DISCORD_WEBHOOK_URL: ${ALERT_DISCORD_WEBHOOK_URL:-${DISCORD_WEBHOOK_URL:-}}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
       CONFIG_FILE: /root/config.yaml
